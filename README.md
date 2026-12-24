@@ -28,7 +28,7 @@ The integration picks a profile from the name the bike advertises, the way the T
 | `Longtail Duo` | long tail duo/CGO009_D | ✅ **tested** | all features confirmed on the bike |
 | `CGO009_D` | long tail duo/CGO009_D | 🧪 untested | same requests as the Longtail Duo; the app sends it no clock |
 | `CGO009` (not `CGO009L`) | 009 | 🧪 untested | also reports an assist level (`0x12`), not yet a sensor; the app sends it no clock |
-| `CGO800`, `CGO800 Plus`, `CGO800S` | 800s | 🧪 untested | checksum low byte first, odometer in whole km; some CGO800 Plus displays need the encrypted session and then do not answer; the app sends it no clock |
+| `CGO800`, `CGO800 Plus`, `CGO800S` | 800s | 🧪 untested | checksum low byte first, odometer in whole km; some CGO800 Plus displays need the encrypted session and then do not answer; the app sends it no clock. Reading the CGO800 Plus was confirmed by a third party on [tenways-bridge](https://github.com/stein155/tenways-bridge) (same checksum and odometer details); not tested with this integration, and the writes are not confirmed |
 | `AGO`, `AGOX`, `AGOT`, `CARGO`, `CGO009L` | ago (the app's default) | 🧪 untested | the app sends the clock to AGOX, AGOT and CARGO only |
 | `AGO AIR`, `Wayfarer_B`, `AGOX_D`, `AGOT_D`, `CGO COMPACT_D`, `AGO AIR-BELT_D` | AGO AIR | ⛔ not supported | encrypted King Meter session |
 | `CGO600_D` | CGO600_D | ⛔ not supported | `0x57` frames, not King Meter |
