@@ -19,3 +19,11 @@ async def test_diagnostics_say_whether_writes_are_allowed(hass):
     result = await async_get_config_entry_diagnostics(hass, entry)
     assert result["model"]["writes_allowed"] is True
     assert result["model"]["advertised_name"] == "Longtail Duo"
+
+
+async def test_diagnostics_count_the_polls(hass):
+    entry = await _setup_without_bike(hass)
+    entry.runtime_data.failed_polls = 2
+    entry.runtime_data.last_error = "TimeoutError"
+    result = await async_get_config_entry_diagnostics(hass, entry)
+    assert result["polls"] == {"successful_reads": 0, "failed_polls": 2, "last_error": "TimeoutError"}

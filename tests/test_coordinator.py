@@ -11,9 +11,11 @@ import pytest
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
+from tenways_ble import TenwaysBike
 from tenways_ble.const import TENWAYS_NOTIFY_UUID, TENWAYS_WRITE_UUID
 from tenways_ble.protocol import CMD_STATUS, INFO_REQUEST, STATUS_REQUEST, TYPE_READ, build_frame
 
+from custom_components.tenways.const import BATTERY_UUID
 from custom_components.tenways.coordinator import TenwaysCoordinator
 
 ADDRESS = "E8:88:6C:31:B3:0D"
@@ -69,7 +71,13 @@ def advertising():
     info = SimpleNamespace(time=time.monotonic(), rssi=-60, name="Longtail Duo")
     with patch("custom_components.tenways.coordinator.bluetooth.async_last_service_info", return_value=info), \
          patch("custom_components.tenways.coordinator.bluetooth.async_ble_device_from_address", return_value=object()):
-        yield
+        yield info
+
+
+@pytest.fixture(autouse=True)
+def short_reply_timeout(monkeypatch):
+    """Do not wait the library's 5 s for replies a fake bike never sends."""
+    monkeypatch.setitem(TenwaysBike.__init__.__kwdefaults__, "response_timeout", 0.05)
 
 
 async def _refresh(hass, *bikes):
@@ -210,13 +218,19 @@ async def test_failed_read_keeps_last_values(hass, advertising):
     assert coordinator.data.odometer == 120.1
     assert coordinator.data.traction_battery == 68
     assert coordinator.data.last_successful_read == read_at
-    assert coordinator.data.speed is None
+    assert coordinator.data.speed == 0.0  # a single failure keeps the live values too
 
 
 async def test_unanswered_status_keeps_last_values(hass, advertising):
     first, second = await _refresh(hass, FakeBike(), FakeBike(replies={}))
     assert second.traction_battery == 68
-    assert second.speed is None and second.light is None
+    assert second.speed == 0.0 and second.light is False  # one failed poll does not drop the live values
+
+
+async def test_live_values_lapse_after_two_failed_polls(hass, advertising):
+    *_, third = await _refresh(hass, FakeBike(), FakeBike(replies={}), TimeoutError())
+    assert third.speed is None and third.light is None and third.power is None
+    assert third.traction_battery == 68
 
 
 async def test_reappearing_bike_triggers_refresh(hass):
@@ -269,6 +283,7 @@ async def test_live_values_expire_without_advertisements(hass, advertising):
         await coordinator.async_refresh()
     assert coordinator.data.bluetooth_visible and coordinator.data.speed == 0.0
     coordinator.async_handle_advertisement(None, None)
+    advertising.time -= 200  # the last advertisement is that old by then
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=200))
     await hass.async_block_till_done()
     data = coordinator.data
@@ -651,3 +666,103 @@ async def test_the_option_logs_a_warning_for_an_unconfirmed_model(hass, advertis
     caplog.clear()
     off._bike(object())
     assert "allowed by the option" not in caplog.text
+
+
+# --- Weak signal and unchanged advertisements ------------------------------------------------
+
+async def test_unchanged_advertisements_keep_the_bike_present(hass, advertising):
+    """HA does not call back for unchanged advertisements; the timer must look when the last came."""
+    coordinator = TenwaysCoordinator(hass, ADDRESS, 300)
+    with patch("custom_components.tenways.coordinator.establish_connection", return_value=FakeBike()):
+        await coordinator.async_refresh()
+    coordinator._new_session = False
+    coordinator.async_handle_advertisement(None, None)
+    advertising.time = time.monotonic() - 20  # newer than the only callback
+    with patch("custom_components.tenways.coordinator.async_call_later") as later:
+        coordinator._async_expire_live(None)
+    assert coordinator.data.light is False and coordinator.data.bluetooth_visible
+    assert not coordinator._new_session  # no new session, so no trip reset in the middle of a ride
+    assert later.call_args.args[1] == pytest.approx(100, abs=2)  # the rest of the 120 s
+    # Once it is really quiet, the values lapse.
+    advertising.time = time.monotonic() - 121
+    coordinator._expiry = None
+    coordinator._async_expire_live(None)
+    assert coordinator.data.light is None and coordinator._new_session
+
+
+async def test_a_failed_poll_is_retried_soon_but_not_forever(hass, advertising):
+    coordinator = TenwaysCoordinator(hass, ADDRESS, 300)
+    remove = coordinator.async_add_listener(lambda: None)
+    with patch("custom_components.tenways.coordinator.establish_connection", side_effect=TimeoutError) as connect, \
+         patch("custom_components.tenways.coordinator.async_call_later") as later:
+        for _ in range(5):
+            await coordinator.async_refresh()
+    assert connect.call_count == 5
+    assert [call.args[1] for call in later.call_args_list] == [15, 15, 15]  # then the poll interval
+    assert coordinator.failed_polls == 5 and coordinator.last_error == "TimeoutError"
+    remove()
+    await coordinator.async_shutdown()
+
+
+async def test_the_retry_polls_and_a_read_ends_the_series(hass, advertising):
+    coordinator = TenwaysCoordinator(hass, ADDRESS, 300)
+    remove = coordinator.async_add_listener(lambda: None)
+    with patch("custom_components.tenways.coordinator.establish_connection", side_effect=[TimeoutError(), FakeBike()]):
+        await coordinator.async_refresh()
+        assert coordinator._retry is not None
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=16))
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert coordinator.data.traction_battery == 68
+    assert coordinator._retry is None and coordinator._failures_in_row == 0
+    assert (coordinator.successful_reads, coordinator.failed_polls) == (1, 1)
+    remove()
+    await coordinator.async_shutdown()
+
+
+async def test_shutdown_cancels_the_retry(hass, advertising):
+    coordinator = TenwaysCoordinator(hass, ADDRESS, 300)
+    coordinator.async_add_listener(lambda: None)
+    with patch("custom_components.tenways.coordinator.establish_connection", side_effect=TimeoutError):
+        await coordinator.async_refresh()
+    assert coordinator._retry is not None
+    await coordinator.async_shutdown()
+    assert coordinator._retry is None
+
+
+class BatteryFieldBike(FakeBike):
+    """Answers the standard battery field (0x2A19), which is not the traction battery."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        known = self._services.get_characteristic
+        self._services = SimpleNamespace(get_characteristic=lambda uuid: uuid if uuid == BATTERY_UUID else known(uuid))
+
+    async def read_gatt_char(self, uuid, **kwargs):
+        return b"\x01"
+
+
+async def test_the_standard_battery_field_does_not_date_the_values(hass, advertising):
+    (data,) = await _refresh(hass, BatteryFieldBike(replies={}))
+    assert data.battery_level == 1
+    assert data.last_successful_read is None
+
+
+async def test_the_standard_battery_field_dates_an_endpoint_that_has_nothing_else(hass, advertising):
+    (data,) = await _refresh(hass, BatteryFieldBike(king_meter=False))
+    assert data.battery_level == 1
+    assert data.last_successful_read is not None
+
+
+async def test_reset_trip_is_not_sent_when_the_trip_was_not_read(hass, advertising):
+    coordinator = TenwaysCoordinator(hass, ADDRESS, 300, advertised_name="Longtail Duo")
+    with patch("custom_components.tenways.coordinator.establish_connection", return_value=FakeBike()):
+        await coordinator.async_refresh()
+    read_at = coordinator.data.last_successful_read
+    bike = FakeBike(replies={CLEAR_TRIP: CLEAR_TRIP})  # would acknowledge the clear, but not the status
+    with patch("custom_components.tenways.coordinator.establish_connection", return_value=bike):
+        with pytest.raises(HomeAssistantError) as error:
+            await coordinator.async_reset_trip()
+    assert error.value.translation_key == "trip_reset_failed"
+    assert CLEAR_TRIP not in bike.writes
+    assert coordinator.data.last_successful_read == read_at
+    assert coordinator.data.trip_distance == 120.1

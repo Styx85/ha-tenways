@@ -17,9 +17,9 @@ The bike advertises two endpoints. Only **Longtail Duo** (King Meter service) de
 - Sensor values should be considered experimental until confirmed live.
 - Firmware changes may require updating the command/parser.
 - The proprietary poll runs on any configured device exposing the King Meter service; other TENWAYS models are untested. Poll interval: five minutes by default, adjustable in the integration options (30–3600 s). Each poll opens a short BLE connection; the TENWAYS app cannot connect at the same time.
-- Bluetooth proxies must support active GATT connections. At a weak signal (around −85 dBm) some reads time out; the values from the last good read stay.
+- Bluetooth proxies must support active GATT connections. At a weak signal (around −85 dBm) some reads time out; the values from the last good read stay. After a failed poll HA tries again after 15 s, up to three times, while the bike still advertises. The diagnostics download counts successful reads and failed polls since the start; many failures mean the adapter or proxy is too far away.
 - HA only connects while the bike advertises (seen within the last 120 s). The bike stops advertising when it is switched off, so HA only reads it while it is on. When it reappears, HA polls immediately instead of waiting for the next interval. While HA is connected, the display shows a Bluetooth symbol.
-- While the bike is off, out of range or a read fails, every sensor keeps its last read value, also across HA restarts; "Last successful read" says when it was read. Only current speed, light, remaining range, power and signal strength become unavailable.
+- While the bike is off, out of range or a read fails, every sensor keeps its last read value, also across HA restarts; "Last successful read" says when it was read. Only current speed, light, remaining range, power and signal strength become unavailable; a single failed poll does not do that yet.
 - Live values (current speed, light, remaining range, power) lapse after two minutes without an advertisement instead of waiting for the next poll. "Last successful read" only moves when a valid reply arrived.
 - The integration offers a diagnostics download (Bluetooth address and serial number redacted); attach it to bug reports.
 - For bugs, enable debug logs for `custom_components.tenways` and submit a redacted excerpt. **Never publish a raw phone HCI log**; it may contain other devices' traffic and identifiers.
@@ -27,7 +27,7 @@ The bike advertises two endpoints. Only **Longtail Duo** (King Meter service) de
 ## Related projects
 
 - **[tenways-bridge](https://github.com/stein155/tenways-bridge)** is an ESPHome firmware for an ESP32 that sits where the bike is parked, connects to the bike by itself and reports to Home Assistant. It supports more display types (Nordic UART and King Meter, including an encrypted session) and can switch the light. It lists the Longtail Duo as experimental and builds on our protocol notes. Choose it if you want a dedicated device and do not mind its firmware.
-- **This integration** uses Home Assistant's own Bluetooth stack, so a standard ESPHome Bluetooth proxy with active connections is enough, and it only reads, except for the clock sync and clearing the trip, each sent only when its button is pressed (by you or an automation); there is no unlock, light or configuration command.
+- **This integration** uses Home Assistant's own Bluetooth stack, so a standard ESPHome Bluetooth proxy with active connections is enough, and it only reads, except for the clock sync and clearing the trip, each sent only when its button is pressed or its automatic option is on; there is no unlock, light or configuration command.
 
 Both are unofficial and not affiliated with TENWAYS.
 

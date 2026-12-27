@@ -60,6 +60,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: TenwaysConfigEntry) -> b
         auto_clock=entry.options.get(CONF_AUTO_CLOCK, False),
         advertised_name=entry.data.get(CONF_ADVERTISED_NAME), on_name_seen=name_seen,
         allow_unconfirmed_writes=entry.options.get(CONF_UNCONFIRMED_WRITES, False),
+        config_entry=entry,
     )
     entry.runtime_data = coordinator
     # Options that need a reload when they change (see _async_options_updated).
