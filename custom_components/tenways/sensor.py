@@ -83,7 +83,7 @@ class TenwaysSensor(TenwaysEntity, RestoreSensor):
         elif key in ("odometer", "trip_distance"):
             self._attr_native_unit_of_measurement = "km"
             self._attr_device_class = SensorDeviceClass.DISTANCE
-            # Lifetime counters: the bike only resets the trip when told to (in the TENWAYS app).
+            # The trip counts until it is cleared (display, button or option); then a new cycle starts.
             self._attr_state_class = SensorStateClass.TOTAL_INCREASING
         elif key == "speed":
             # Field 0x06 read 0 while parked; not yet confirmed while riding.

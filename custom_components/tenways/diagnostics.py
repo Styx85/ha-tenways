@@ -25,6 +25,11 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: Tenways
     return {
         "entry": async_redact_data(entry.as_dict(), TO_REDACT),
         "last_update_success": coordinator.last_update_success,
+        "polls": {
+            "successful_reads": coordinator.successful_reads,
+            "failed_polls": coordinator.failed_polls,
+            "last_error": coordinator.last_error,
+        },
         "model": {
             "name": coordinator.model_name,
             "profile": coordinator.profile.name,

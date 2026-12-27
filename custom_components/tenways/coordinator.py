@@ -17,6 +17,7 @@ from bleak import BleakClient
 from bleak.exc import BleakError
 from bleak_retry_connector import establish_connection
 from homeassistant.components import bluetooth
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_call_later
@@ -26,7 +27,7 @@ from tenways_ble import TenwaysBike, TenwaysError, TenwaysProtocolError
 
 from .const import (
     ADVERTISEMENT_MAX_AGE_SECONDS, DOMAIN, BATTERY_UUID, DEVICE_INFO_UUIDS,
-    KING_METER_TIMEOUT_SECONDS,
+    KING_METER_TIMEOUT_SECONDS, MAX_QUICK_RETRIES, RETRY_SECONDS,
 )
 from .const import ISSUES_URL, KING_METER_NAME_PREFIXES, TRIP_RESET_DAILY, TRIP_RESET_OFF, TRIP_RESET_RIDE
 from .models import model_profile, writes_confirmed
@@ -75,10 +76,10 @@ class TenwaysCoordinator(DataUpdateCoordinator[TenwaysData]):
         totals: TenwaysTotals | None = None, name: str | None = None,
         trip_reset: str = TRIP_RESET_OFF, auto_clock: bool = False,
         advertised_name: str | None = None, on_name_seen: Callable[[str], None] | None = None,
-        allow_unconfirmed_writes: bool = False,
+        allow_unconfirmed_writes: bool = False, config_entry: ConfigEntry | None = None,
     ) -> None:
         super().__init__(
-            hass, _LOGGER, name=f"TENWAYS {address}",
+            hass, _LOGGER, config_entry=config_entry, name=f"TENWAYS {address}",
             update_interval=timedelta(seconds=poll_seconds),
         )
         self.address = address
@@ -106,6 +107,12 @@ class TenwaysCoordinator(DataUpdateCoordinator[TenwaysData]):
         self._last: dict[str, float | int | str] = {}
         self._absent = True
         self._expiry: CALLBACK_TYPE | None = None
+        self._retry: CALLBACK_TYPE | None = None
+        self._failures_in_row = 0
+        # Since the start, for the diagnostics. The error is a type name only: messages may hold the address.
+        self.successful_reads = 0
+        self.failed_polls = 0
+        self.last_error: str | None = None
         # One BLE session at a time: a poll and a clock sync must not share the bike.
         self._ble_lock = asyncio.Lock()
 
@@ -185,6 +192,8 @@ class TenwaysCoordinator(DataUpdateCoordinator[TenwaysData]):
         if device is None or not visible:
             self._absent = True
             self._new_session = True
+            self._failures_in_row = 0
+            self._cancel_retry()
             return fallback
         self._absent = False
 
@@ -195,14 +204,6 @@ class TenwaysCoordinator(DataUpdateCoordinator[TenwaysData]):
                 client = await establish_connection(
                     BleakClient, device, self.address, max_attempts=2, timeout=20.0,
                 )
-                if client.services.get_characteristic(BATTERY_UUID):
-                    try:
-                        raw = bytes(await asyncio.wait_for(client.read_gatt_char(BATTERY_UUID), 8))
-                        if len(raw) == 1 and raw[0] <= 100:
-                            self._last['battery_level'] = raw[0]
-                            read_ok = True
-                    except Exception as exc:
-                        _LOGGER.debug('Standard battery read unavailable: %s', exc)
                 bike = self._bike(client)
                 try:
                     telemetry = await asyncio.wait_for(
@@ -210,9 +211,15 @@ class TenwaysCoordinator(DataUpdateCoordinator[TenwaysData]):
                     )
                 except TimeoutError:
                     _LOGGER.debug('King Meter exchange timed out (%s)', self.address)
+                    self.last_error = "TimeoutError"
                     telemetry = {}
-                read_ok = read_ok or bool(telemetry)
+                read_ok = bool(telemetry)
                 live = self._account(telemetry)
+                if telemetry:
+                    self._poll_succeeded()
+                elif self.profile.supported and bike.supports_protocol():
+                    self._poll_failed()
+                    live = self._live_after_failure()
                 published = False
 
                 def publish_read() -> None:
@@ -235,6 +242,16 @@ class TenwaysCoordinator(DataUpdateCoordinator[TenwaysData]):
                         await self._async_automatic_writes(bike, publish_read)
                     except Exception:  # never lose the read over an automatic write
                         _LOGGER.exception("Automatic write to %s failed", self.address)
+                # After the values that matter: this field is no traction battery (see docs/entities.md).
+                if client.services.get_characteristic(BATTERY_UUID):
+                    try:
+                        raw = bytes(await asyncio.wait_for(client.read_gatt_char(BATTERY_UUID), 8))
+                        if len(raw) == 1 and raw[0] <= 100:
+                            self._last['battery_level'] = raw[0]
+                            # It dates the values only where it is the only one there is.
+                            read_ok = read_ok or not bike.supports_protocol()
+                    except Exception as exc:
+                        _LOGGER.debug('Standard battery read unavailable: %s', exc)
                 # Optional reads only when advertised as present in the GATT table.
                 for key, uuid in DEVICE_INFO_UUIDS.items():
                     if key in self._last:
@@ -264,13 +281,44 @@ class TenwaysCoordinator(DataUpdateCoordinator[TenwaysData]):
             except Exception as exc:
                 # Retain advertisement diagnostics even if GATT is busy or fails.
                 _LOGGER.debug("TENWAYS read failed (%s): %s", self.address, exc)
-                return fallback
+                self.last_error = type(exc).__name__
+                self._poll_failed()
+                return replace(fallback, **self._live_after_failure())
             finally:
                 if client is not None and client.is_connected:
                     try:
                         await asyncio.wait_for(client.disconnect(), 5)
                     except Exception as exc:
                         _LOGGER.debug("TENWAYS disconnect failed: %s", exc)
+
+    def _poll_succeeded(self) -> None:
+        self.successful_reads += 1
+        self._failures_in_row = 0
+        self._cancel_retry()
+
+    def _poll_failed(self) -> None:
+        """The bike advertises but was not read: count it, and try again soon, a few times."""
+        self.failed_polls += 1
+        self._failures_in_row += 1
+        self._cancel_retry()
+        # Like the regular polls, only while entities listen.
+        if self._failures_in_row <= MAX_QUICK_RETRIES and self.profile.supported and self._listeners:
+            self._retry = async_call_later(self.hass, RETRY_SECONDS, self._async_retry)
+
+    def _live_after_failure(self) -> dict:
+        """The live values survive one failed poll; a second one in a row lets them lapse."""
+        if self._failures_in_row > 1 or self.data is None:
+            return {}
+        return {key: getattr(self.data, key) for key in LIVE_FIELDS if key != 'rssi'}
+
+    async def _async_retry(self, _now: datetime) -> None:
+        self._retry = None
+        await self.async_request_refresh()
+
+    def _cancel_retry(self) -> None:
+        if self._retry is not None:
+            self._retry()
+            self._retry = None
 
     @callback
     def async_handle_advertisement(
@@ -368,7 +416,11 @@ class TenwaysCoordinator(DataUpdateCoordinator[TenwaysData]):
         self._require_writes()
 
         async def read_then_clear(bike: TenwaysBike) -> None:
-            live = self._account(await self._async_read_king_meter(bike))
+            telemetry = await self._async_read_king_meter(bike)
+            if not telemetry:
+                # Clearing now would lose what was ridden since the last read.
+                raise TenwaysError("no status reply, trip not cleared")
+            live = self._account(telemetry)
             # Show the ride as read before it is cleared (trip sensors' history and statistics).
             if self.data is not None:
                 self._last_successful_read = datetime.now(timezone.utc)
@@ -415,6 +467,11 @@ class TenwaysCoordinator(DataUpdateCoordinator[TenwaysData]):
     def _async_expire_live(self, _now: datetime) -> None:
         """No advertisement for a while: live values and visibility lapse before the next poll."""
         self._expiry = None
+        # HA does not call back for unchanged advertisements, so look when the last one really came.
+        info = bluetooth.async_last_service_info(self.hass, self.address, connectable=True)
+        if info is not None and (left := ADVERTISEMENT_MAX_AGE_SECONDS - (time.monotonic() - info.time)) > 0:
+            self._expiry = async_call_later(self.hass, left, self._async_expire_live)
+            return
         self._absent = True
         self._new_session = True
         if self.data is not None:
@@ -427,6 +484,7 @@ class TenwaysCoordinator(DataUpdateCoordinator[TenwaysData]):
         if self._expiry is not None:
             self._expiry()
             self._expiry = None
+        self._cancel_retry()
         await super().async_shutdown()
 
     async def _async_read_king_meter(self, bike: TenwaysBike) -> dict[str, float | int | None]:
@@ -449,6 +507,7 @@ class TenwaysCoordinator(DataUpdateCoordinator[TenwaysData]):
             status = await bike.read_status()
         except (TenwaysError, TenwaysProtocolError, TimeoutError) as exc:
             _LOGGER.debug('Longtail telemetry unavailable (%s): %s', self.address, exc)
+            self.last_error = type(exc).__name__
             return {}
         return {
             'traction_battery': status.battery_percent,
